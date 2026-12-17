@@ -1963,7 +1963,26 @@ impl Actor {
                 ips = loopback;
             }
 
+            let wildcard_bound = crate::wildcard_bound();
             for ip in ips {
+                // Skip proxy fake-ip (198.18.0.0/15), explicitly bound IPs (already advertised
+                // with their dedicated port), and overlay IPs on interface-pinned wildcard sockets.
+                if matches!(ip, IpAddr::V4(v4) if matches!(v4.octets(), [198, 18 | 19, ..])) {
+                    continue;
+                }
+                if local_addrs
+                    .iter()
+                    .any(|(bound, _)| !bound.ip().is_unspecified() && bound.ip() == ip)
+                {
+                    continue;
+                }
+                let is_overlay = match ip {
+                    IpAddr::V4(v4) => v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]),
+                    IpAddr::V6(v6) => v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+                };
+                if wildcard_bound && is_overlay {
+                    continue;
+                }
                 let port_if_unspecified = match ip {
                     IpAddr::V4(_) => has_ipv4_unspecified,
                     IpAddr::V6(_) => has_ipv6_unspecified,
