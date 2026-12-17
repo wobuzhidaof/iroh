@@ -1297,10 +1297,16 @@ impl EndpointInner {
             .ok();
     }
 
-    #[cfg(all(test, with_crypto_provider))]
-    async fn force_network_change(&self, is_major: bool) {
+    pub(crate) async fn force_network_change(&self, is_major: bool) {
         self.actor_sender
             .send(ActorMessage::ForceNetworkChange(is_major))
+            .await
+            .ok();
+    }
+
+    pub(crate) async fn probe_direct_paths(&self, remote: EndpointId, addrs: Vec<SocketAddr>) {
+        self.actor_sender
+            .send(ActorMessage::ProbeDirectPaths(remote, addrs))
             .await
             .ok();
     }
@@ -1396,8 +1402,8 @@ enum ActorMessage {
     ),
     /// Re-evaluate direct addresses, e.g. after configured external addresses changed.
     DirectAddrRefresh,
-    #[cfg(all(test, with_crypto_provider))]
     ForceNetworkChange(bool),
+    ProbeDirectPaths(EndpointId, Vec<SocketAddr>),
 }
 
 /// State for polling until a default route is available after a network change.
@@ -1818,9 +1824,11 @@ impl Actor {
                     self.update_direct_addresses(report.as_ref());
                 }
             }
-            #[cfg(all(test, with_crypto_provider))]
             ActorMessage::ForceNetworkChange(is_major) => {
                 self.handle_network_change(is_major);
+            }
+            ActorMessage::ProbeDirectPaths(remote, addrs) => {
+                self.remote_map.probe_direct_paths(remote, addrs).await;
             }
         }
     }

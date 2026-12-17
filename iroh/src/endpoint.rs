@@ -1739,6 +1739,23 @@ impl Endpoint {
         self.inner.network_change().await;
     }
 
+    /// Forces a network change notification even when OS interface snapshots appear unchanged
+    /// (for example after iOS background socket reclamation).
+    pub async fn force_network_change(&self, is_major: bool) {
+        if self.is_closed() {
+            return;
+        }
+        self.inner.force_network_change(is_major).await;
+    }
+
+    /// Opens candidate direct IP paths on active connections to `remote` and triggers holepunching.
+    pub async fn probe_direct_paths(&self, remote: EndpointId, addrs: Vec<std::net::SocketAddr>) {
+        if self.is_closed() {
+            return;
+        }
+        self.inner.probe_direct_paths(remote, addrs).await;
+    }
+
     // # Methods to update internal state.
 
     /// Sets the initial user-defined data to be published in Address Lookups for this endpoint.

@@ -378,7 +378,27 @@ impl RemoteStateActor {
             RemoteStateMessage::NetworkChange { is_major } => {
                 self.handle_msg_network_change(is_major);
             }
+            RemoteStateMessage::ProbeDirectPaths(addrs) => {
+                self.handle_msg_probe_direct_paths(addrs);
+            }
         }
+    }
+
+    fn handle_msg_probe_direct_paths(&mut self, addrs: Vec<SocketAddr>) {
+        if self.connections.is_empty() {
+            return;
+        }
+        if !addrs.is_empty() {
+            self.state.paths.insert_multiple(
+                addrs.iter().copied().map(transports::Addr::Ip),
+                Source::App,
+            );
+            for addr in addrs {
+                let tuple = transports::FourTuple::from_remote(transports::Addr::Ip(addr));
+                self.open_path_on_all_conns(&tuple);
+            }
+        }
+        self.trigger_holepunching();
     }
 
     /// Handles [`RemoteStateMessage::AddConnection`].
@@ -1220,6 +1240,8 @@ pub(crate) enum RemoteStateMessage {
     RemoteInfo(oneshot::Sender<RemoteInfo>),
     /// The network status has changed in some way
     NetworkChange { is_major: bool },
+    /// Explicitly open candidate direct IP paths and trigger holepunching.
+    ProbeDirectPaths(Vec<SocketAddr>),
 }
 
 /// Information about a holepunch attempt.
