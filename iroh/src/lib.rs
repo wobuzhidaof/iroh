@@ -304,3 +304,26 @@ pub mod unstable_net_report {
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;
+
+static INTERFACE_RESOLVER: std::sync::OnceLock<fn(std::net::IpAddr) -> Option<u32>> =
+    std::sync::OnceLock::new();
+static WILDCARD_BOUND: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Registers a callback invoked when binding UDP sockets to select an Apple interface index
+/// (`IP_BOUND_IF` / `IPV6_BOUND_IF`). Returning `None` leaves the socket unbound.
+pub fn set_interface_resolver(f: fn(std::net::IpAddr) -> Option<u32>) {
+    let _ = INTERFACE_RESOLVER.set(f);
+}
+
+pub(crate) fn bound_interface(ip: std::net::IpAddr) -> Option<u32> {
+    INTERFACE_RESOLVER.get().and_then(|f| f(ip))
+}
+
+pub(crate) fn set_wildcard_bound(bound: bool) {
+    WILDCARD_BOUND.store(bound, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn wildcard_bound() -> bool {
+    WILDCARD_BOUND.load(std::sync::atomic::Ordering::Relaxed)
+}

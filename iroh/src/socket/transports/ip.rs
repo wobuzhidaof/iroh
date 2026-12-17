@@ -171,7 +171,20 @@ impl IpTransport {
     pub(crate) fn bind(config: Config, metrics: Arc<SocketMetrics>) -> io::Result<Self> {
         let addr: SocketAddr = config.into();
         debug!(?addr, "binding");
-        let socket = netwatch::UdpSocket::bind_full(addr).inspect_err(|err| {
+        let socket = netwatch::UdpSocket::bind_with(
+            addr,
+            netwatch::BindOptions::new().configure_socket(move |s, fam| {
+                let bound = crate::bound_interface(addr.ip());
+                if addr.ip().is_unspecified() {
+                    crate::set_wildcard_bound(bound.is_some());
+                }
+                match bound {
+                    Some(idx) => set_bound_if(&s, fam, idx),
+                    None => Ok(()),
+                }
+            }),
+        )
+        .inspect_err(|err| {
             debug!(%addr, "failed to bind: {err:#}");
         })?;
         let local_addr = socket.local_addr()?;
@@ -483,6 +496,40 @@ impl IpTransports {
     pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut IpTransport> {
         self.v4.iter_mut().chain(self.v6.iter_mut())
     }
+}
+
+#[cfg(target_vendor = "apple")]
+fn set_bound_if(s: &netwatch::SocketRef<'_>, fam: netwatch::IpFamily, idx: u32) -> io::Result<()> {
+    use std::os::fd::{AsFd, AsRawFd};
+    unsafe extern "C" {
+        fn setsockopt(
+            fd: i32,
+            level: i32,
+            name: i32,
+            value: *const std::ffi::c_void,
+            len: u32,
+        ) -> i32;
+    }
+    const IPPROTO_IP: i32 = 0;
+    const IPPROTO_IPV6: i32 = 41;
+    const IP_BOUND_IF: i32 = 25;
+    const IPV6_BOUND_IF: i32 = 125;
+    let (level, opt) = match fam {
+        netwatch::IpFamily::V4 => (IPPROTO_IP, IP_BOUND_IF),
+        netwatch::IpFamily::V6 => (IPPROTO_IPV6, IPV6_BOUND_IF),
+    };
+    let v: i32 = idx as i32;
+    let rc = unsafe { setsockopt(s.as_fd().as_raw_fd(), level, opt, (&v as *const i32).cast(), 4) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn set_bound_if(_: &netwatch::SocketRef<'_>, _: netwatch::IpFamily, _: u32) -> io::Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]
