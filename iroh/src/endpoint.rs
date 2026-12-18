@@ -506,6 +506,38 @@ impl Builder {
         Ok(self)
     }
 
+    /// Reserve an ephemeral UDP source port for an IPv4 destination prefix (1–32 bits).
+    ///
+    /// The socket follows system routing without interface pinning. It participates in
+    /// longest-prefix matching and receives replies, but is excluded from local address
+    /// publication and automatic port mapping. Binding is optional, so a bind failure
+    /// leaves the existing transports in use. Repeating the same prefix is a no-op.
+    #[cfg(not(wasm_browser))]
+    pub fn separate_ipv4_port(
+        mut self,
+        network: std::net::Ipv4Addr,
+        prefix_len: u8,
+    ) -> Result<Self, InvalidSocketAddr> {
+        if prefix_len == 0 {
+            bail!(InvalidSocketAddr::InvalidPrefixLength);
+        }
+        let destinations = Ipv4Net::new(network, prefix_len)
+            .map_err(|_| e!(InvalidSocketAddr::InvalidPrefixLength))?
+            .trunc();
+        if self.transports.iter().any(|t| {
+            matches!(t, TransportConfig::Ip {
+                config: IpConfig::DedicatedV4 { destinations: existing }, ..
+            } if *existing == destinations)
+        }) {
+            return Ok(self);
+        }
+        self.transports.push(TransportConfig::Ip {
+            config: IpConfig::DedicatedV4 { destinations },
+            is_user_defined: true,
+        });
+        Ok(self)
+    }
+
     /// Removes all IP based transports.
     #[cfg(not(wasm_browser))]
     pub fn clear_ip_transports(mut self) -> Self {
@@ -3600,6 +3632,44 @@ mod tests {
             .bind()
             .await?;
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dedicated_ipv4_port_is_not_advertised() -> Result {
+        for prefix in [0, 33] {
+            assert!(
+                Endpoint::builder(presets::Minimal)
+                    .separate_ipv4_port(Ipv4Addr::LOCALHOST, prefix)
+                    .is_err()
+            );
+        }
+        let ep = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))?
+            .separate_ipv4_port(Ipv4Addr::LOCALHOST, 8)?
+            .separate_ipv4_port(Ipv4Addr::new(127, 0, 0, 2), 8)?
+            .bind()
+            .await?;
+        let bound = ep.bound_sockets();
+        assert_eq!(bound.len(), 2);
+        let public = bound.iter().find(|addr| addr.ip().is_loopback()).unwrap();
+        let mut addrs = ep.watch_addr().stream();
+        let advertised = time::timeout(Duration::from_secs(3), async {
+            loop {
+                let addr = addrs.next().await.expect("endpoint is open");
+                if addr.ip_addrs().any(|addr| addr == public) {
+                    break addr;
+                }
+            }
+        })
+        .await
+        .expect("local bind address was not advertised");
+        assert_eq!(
+            advertised.ip_addrs().copied().collect::<Vec<_>>(),
+            [*public]
+        );
+        ep.close().await;
         Ok(())
     }
 

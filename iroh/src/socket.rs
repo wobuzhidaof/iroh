@@ -362,9 +362,9 @@ pub(crate) struct Socket {
     /// Local addresses
     local_addrs_watch: LocalAddrsWatch,
     home_relay_watch: HomeRelayWatcher,
-    /// Currently bound IP addresses of all sockets
+    /// Requested bind addresses, with one slot per socket. Private source ports have no entry to advertise.
     #[cfg(not(wasm_browser))]
-    ip_bind_addrs: Vec<SocketAddr>,
+    ip_bind_addrs: Vec<Option<SocketAddr>>,
     /// The DNS resolver to be used in this socket.
     #[cfg(not(wasm_browser))]
     dns_resolver: DnsResolver,
@@ -423,7 +423,7 @@ impl Socket {
     }
 
     #[cfg(not(wasm_browser))]
-    fn ip_bind_addrs(&self) -> &[SocketAddr] {
+    fn ip_bind_addrs(&self) -> &[Option<SocketAddr>] {
         &self.ip_bind_addrs
     }
 
@@ -947,13 +947,8 @@ impl EndpointInner {
         )
         .map_err(|err| e!(BindError::Sockets, err))?;
 
-        if let Some(v4_port) = transports.local_addrs().into_iter().find_map(|t| {
-            if let transports::Addr::Ip(SocketAddr::V4(addr)) = t {
-                Some(addr.port())
-            } else {
-                None
-            }
-        }) {
+        #[cfg(not(wasm_browser))]
+        if let Some(v4_port) = transports.port_mapping_port() {
             // NOTE: we can end up with a zero port if `netwatch::UdpSocket::socket_addr` fails
             match v4_port.try_into() {
                 Ok(non_zero_port) => {
@@ -966,13 +961,11 @@ impl EndpointInner {
         let (actor_sender, actor_receiver) = mpsc::channel(256);
 
         #[cfg(not(wasm_browser))]
-        let has_ipv6_transport = transports
-            .ip_bind_addrs()
-            .into_iter()
-            .any(|addr| addr.is_ipv6());
-
+        let ip_bind_addrs = transports.ip_bind_addrs();
         #[cfg(not(wasm_browser))]
-        let has_ip_transports = !transports.ip_bind_addrs().is_empty();
+        let has_ipv6_transport = ip_bind_addrs.iter().flatten().any(SocketAddr::is_ipv6);
+        #[cfg(not(wasm_browser))]
+        let has_ip_transports = !ip_bind_addrs.is_empty();
 
         let direct_addrs = DiscoveredDirectAddrs::default();
 
@@ -1006,7 +999,7 @@ impl EndpointInner {
             local_addrs_watch: transports.local_addrs_watch(),
             home_relay_watch,
             #[cfg(not(wasm_browser))]
-            ip_bind_addrs: transports.ip_bind_addrs(),
+            ip_bind_addrs,
             tls_config: tls_config.clone(),
             proxy_url: proxy_url.clone(),
             hooks,
@@ -1873,7 +1866,7 @@ impl Actor {
                 // port locally, assume they might've added a static
                 // port mapping on their router to the same explicit
                 // port that we are running with. Worst case it's an invalid candidate mapping.
-                let port = self.sock.ip_bind_addrs().iter().find_map(|addr| {
+                let port = self.sock.ip_bind_addrs().iter().flatten().find_map(|addr| {
                     if addr.port() != 0 {
                         Some(addr.port())
                     } else {
@@ -1936,6 +1929,7 @@ impl Actor {
             .iter()
             .copied()
             .zip(self.sock.ip_local_addrs())
+            .filter_map(|(bind, local)| bind.map(|addr| (addr, local)))
             .collect();
 
         // Do we listen on any IPv4 unspecified address?

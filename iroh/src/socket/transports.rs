@@ -370,6 +370,7 @@ impl Transports {
     ///
     /// For IP based transports this is the [`SocketAddr`] of the socket,
     /// for relay transports, this is the home relay.
+    #[cfg(not(wasm_browser))]
     pub(crate) fn local_addrs(&self) -> Vec<Addr> {
         self.local_addrs_watch().get()
     }
@@ -412,9 +413,18 @@ impl Transports {
         })
     }
 
-    /// Returns the bound addresses for IP based transports
+    /// Only map ports that accept general inbound traffic.
     #[cfg(not(wasm_browser))]
-    pub(crate) fn ip_bind_addrs(&self) -> Vec<SocketAddr> {
+    pub(crate) fn port_mapping_port(&self) -> Option<u16> {
+        self.ip
+            .iter()
+            .find(|t| t.bind_addr().is_some_and(|addr| addr.is_ipv4()))
+            .map(|t| t.local_addr_watch().get().port())
+    }
+
+    /// Keep a slot per socket, including private source ports without a published bind address.
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn ip_bind_addrs(&self) -> Vec<Option<SocketAddr>> {
         self.ip.iter().map(|t| t.bind_addr()).collect()
     }
 
@@ -1380,6 +1390,71 @@ mod tests {
             selected.iter().take(4).copied().collect::<Vec<_>>(),
             vec![2, 1, 2, 1],
         );
+    }
+
+    #[cfg(not(wasm_browser))]
+    #[tokio::test]
+    async fn dedicated_ipv4_port_routes_only_its_prefix() {
+        let configs = [
+            IpConfig::V4 {
+                ip_net: "0.0.0.0/0".parse().unwrap(),
+                port: 0,
+                is_required: true,
+                is_default: true,
+            },
+            IpConfig::DedicatedV4 {
+                destinations: "127.0.0.0/8".parse().unwrap(),
+            },
+        ];
+        let transports = Transports {
+            ip: IpTransports::bind(configs.into_iter(), &EndpointMetrics::default()).unwrap(),
+            relay: Vec::new(),
+            custom: Vec::new(),
+            poll_recv_counter: 0,
+            recv_infos: Default::default(),
+            consecutive_total_recv_failures: 0,
+        };
+        let mut sender = transports.create_sender();
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local = receiver.local_addr().unwrap();
+        let mapped = SocketAddr::new("::ffff:127.0.0.1".parse().unwrap(), local.port());
+        let path = FourTuple::from_remote(mapped.into());
+        let tx = Transmit {
+            ecn: None,
+            contents: b"test",
+            segment_size: None,
+        };
+        std::future::poll_fn(|cx| Pin::new(&mut sender).poll_send(cx, &path, &tx))
+            .await
+            .unwrap();
+        let (_, from) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            receiver.recv_from(&mut [0; 16]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let ports: Vec<_> = transports
+            .ip
+            .iter()
+            .map(|t| t.local_addr_watch().get().port())
+            .collect();
+        assert_eq!(ports.len(), 2);
+        assert_eq!(from.port(), ports[0]);
+        assert_ne!(ports[0], ports[1]);
+        assert_eq!(transports.port_mapping_port(), Some(ports[1]));
+        assert_eq!(
+            transports.ip_bind_addrs(),
+            [None, Some("0.0.0.0:0".parse().unwrap())]
+        );
+        let dedicated = configs[1];
+        assert!(!dedicated.is_required());
+        assert!(!dedicated.is_default());
+        assert!(dedicated.is_valid_send_addr(Some(local.ip()), local));
+        assert!(!dedicated.is_valid_send_addr(Some("::1".parse().unwrap()), local));
+        for other in ["192.0.2.1:1234", "[::1]:1234"] {
+            assert!(!dedicated.is_valid_send_addr(None, other.parse().unwrap()));
+        }
     }
 
     #[cfg(target_os = "linux")]

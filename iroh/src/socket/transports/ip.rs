@@ -45,6 +45,8 @@ pub(crate) enum Config {
         /// Is this a default route?
         is_default: bool,
     },
+    /// Match on the remote prefix, independently of the local interface address.
+    DedicatedV4 { destinations: Ipv4Net },
     /// General IPv6 binding
     V6 {
         /// The IP address to bind on
@@ -63,7 +65,7 @@ pub(crate) enum Config {
 impl Config {
     /// Is this a v4 config.
     pub(crate) fn is_ipv4(&self) -> bool {
-        matches!(self,  | Self::V4 { .. })
+        matches!(self, Self::V4 { .. } | Self::DedicatedV4 { .. })
     }
 
     /// Is this a v6 config.
@@ -74,6 +76,7 @@ impl Config {
     /// Returns the prefix len for the address.
     pub(crate) fn prefix_len(&self) -> u8 {
         match self {
+            Self::DedicatedV4 { destinations } => destinations.prefix_len(),
             Self::V4 { ip_net, .. } => ip_net.prefix_len(),
             Self::V6 { ip_net, .. } => ip_net.prefix_len(),
         }
@@ -82,6 +85,7 @@ impl Config {
     /// Is this a default config?
     pub(crate) fn is_default(&self) -> bool {
         match self {
+            Self::DedicatedV4 { .. } => false,
             Self::V4 { is_default, .. } => *is_default,
             Self::V6 { is_default, .. } => *is_default,
         }
@@ -90,6 +94,7 @@ impl Config {
     /// Is this required to bind.
     pub(crate) fn is_required(&self) -> bool {
         match self {
+            Self::DedicatedV4 { .. } => false,
             Self::V4 { is_required, .. } => *is_required,
             Self::V6 { is_required, .. } => *is_required,
         }
@@ -112,6 +117,10 @@ impl Config {
 
     /// Does this configuration match to send to the given `src` and `dst` address.
     pub(crate) fn is_valid_send_addr(&self, src: Option<IpAddr>, dst: SocketAddr) -> bool {
+        if let Self::DedicatedV4 { destinations } = self {
+            return matches!(dst, SocketAddr::V4(dst) if destinations.contains(dst.ip()))
+                && !matches!(src, Some(IpAddr::V6(_)));
+        }
         match src {
             Some(src) => match (self, src) {
                 (Self::V4 { ip_net, .. }, IpAddr::V4(src)) => {
@@ -154,6 +163,7 @@ impl Config {
 impl From<Config> for SocketAddr {
     fn from(value: Config) -> Self {
         match value {
+            Config::DedicatedV4 { .. } => SocketAddr::from(([0, 0, 0, 0], 0)),
             Config::V4 { ip_net, port, .. } => {
                 SocketAddr::V4(SocketAddrV4::new(ip_net.addr(), port))
             }
@@ -174,6 +184,9 @@ impl IpTransport {
         let socket = netwatch::UdpSocket::bind_with(
             addr,
             netwatch::BindOptions::new().configure_socket(move |s, fam| {
+                if matches!(config, Config::DedicatedV4 { .. }) {
+                    return Ok(());
+                }
                 let bound = crate::bound_interface(addr.ip());
                 if addr.ip().is_unspecified() {
                     crate::set_wildcard_bound(bound.is_some());
@@ -255,8 +268,11 @@ impl IpTransport {
         self.socket.may_fragment()
     }
 
-    pub(crate) fn bind_addr(&self) -> SocketAddr {
-        self.config.into()
+    pub(crate) fn bind_addr(&self) -> Option<SocketAddr> {
+        match self.config {
+            Config::DedicatedV4 { .. } => None,
+            config => Some(config.into()),
+        }
     }
 
     pub(super) fn create_network_change_sender(&self) -> IpNetworkChangeSender {
