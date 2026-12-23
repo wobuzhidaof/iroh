@@ -1788,6 +1788,14 @@ impl Endpoint {
         self.inner.probe_direct_paths(remote, addrs).await;
     }
 
+    /// Re-runs the configured [`transports::PathSelector`] on active connections to `remote`.
+    pub async fn reselect_paths(&self, remote: EndpointId) {
+        if self.is_closed() {
+            return;
+        }
+        self.inner.reselect_paths(remote).await;
+    }
+
     // # Methods to update internal state.
 
     /// Sets the initial user-defined data to be published in Address Lookups for this endpoint.

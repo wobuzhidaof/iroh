@@ -340,6 +340,12 @@ impl RemoteMap {
         }
     }
 
+    pub(super) async fn reselect_paths(&mut self, remote: EndpointId) {
+        if let Some(sender) = self.senders.read_only().get(&remote) {
+            let _ = sender.send(RemoteStateMessage::ReselectPaths).await;
+        }
+    }
+
     /// Sends a message to a `RemoteStateActor`, starting it if not running already.
     ///
     /// When sending fails, the actor must be terminating, in which case we wait for its task to

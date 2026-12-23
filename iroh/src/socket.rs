@@ -1304,6 +1304,13 @@ impl EndpointInner {
             .ok();
     }
 
+    pub(crate) async fn reselect_paths(&self, remote: EndpointId) {
+        self.actor_sender
+            .send(ActorMessage::ReselectPaths(remote))
+            .await
+            .ok();
+    }
+
     /// Resolves an [`EndpointAddr`] to an [`EndpointIdMappedAddr`] to connect to via [`EndpointInner::endpoint`].
     ///
     /// This starts a `RemoteStateActor` for the remote if not running already, and then checks
@@ -1397,6 +1404,7 @@ enum ActorMessage {
     DirectAddrRefresh,
     ForceNetworkChange(bool),
     ProbeDirectPaths(EndpointId, Vec<SocketAddr>),
+    ReselectPaths(EndpointId),
 }
 
 /// State for polling until a default route is available after a network change.
@@ -1822,6 +1830,9 @@ impl Actor {
             }
             ActorMessage::ProbeDirectPaths(remote, addrs) => {
                 self.remote_map.probe_direct_paths(remote, addrs).await;
+            }
+            ActorMessage::ReselectPaths(remote) => {
+                self.remote_map.reselect_paths(remote).await;
             }
         }
     }

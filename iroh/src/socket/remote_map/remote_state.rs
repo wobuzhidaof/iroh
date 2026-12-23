@@ -156,6 +156,9 @@ struct State {
     ///
     /// We only select a path once the path is functional in Noq.
     selected_path: Option<transports::FourTuple>,
+    /// Optional secondary path kept open in [`PathStatus::Backup`] so failover
+    /// between IP paths does not have to drop through a relay.
+    backup_path: Option<transports::FourTuple>,
     /// Time at which we should schedule the next holepunch attempt.
     scheduled_holepunch: Option<Instant>,
     /// When to next attempt opening paths in [`Self::pending_open_paths`].
@@ -198,6 +201,7 @@ impl RemoteStateActor {
                 paths: RemotePathState::new(metrics),
                 last_holepunch: None,
                 selected_path: Default::default(),
+                backup_path: None,
                 scheduled_holepunch: None,
                 scheduled_open_path: None,
                 pending_open_paths: VecDeque::new(),
@@ -380,6 +384,11 @@ impl RemoteStateActor {
             }
             RemoteStateMessage::ProbeDirectPaths(addrs) => {
                 self.handle_msg_probe_direct_paths(addrs);
+            }
+            RemoteStateMessage::ReselectPaths => {
+                if !self.connections.is_empty() {
+                    self.select_path();
+                }
             }
         }
     }
@@ -672,12 +681,12 @@ impl RemoteStateActor {
     #[instrument(skip_all)]
     fn select_path(&mut self) {
         let current_path = self.state.selected_path.as_ref();
-        let selected_addr = {
+        let selection = {
             let ctx = PathSelectionContext::new(current_path, &self.connections);
-            self.state.path_selector.select(&ctx).selected().cloned()
+            self.state.path_selector.select(&ctx)
         };
 
-        if let Some(addr) = selected_addr
+        if let Some(addr) = selection.selected().cloned()
             && self.state.selected_path.as_ref() != Some(&addr)
         {
             let prev_remote = self.state.selected_path.replace(addr.clone());
@@ -692,15 +701,20 @@ impl RemoteStateActor {
             trace!(?current_path, "keeping current path");
         }
 
+        self.state.backup_path = selection
+            .backup()
+            .filter(|b| self.state.selected_path.as_ref() != Some(*b))
+            .cloned();
+
         self.apply_selected_path();
     }
 
     /// Propagates a change of [`State::selected_path`] to noq.
     ///
     /// Iterates over all connections and applies the selected path as follows:
-    /// - Closes non-selected IP paths (but keeps one IP path open still)
+    /// - Closes non-selected IP paths (keeping the selected IP path and optional backup IP path)
     /// - Sets all non-selected paths to [`PathStatus::Backup`]
-    /// - Opens the selected path if it does not exist on the connection
+    /// - Opens the selected path (and optional backup path) if not yet on the connection
     /// - Sets the selected path to [`PathStatus::Available`]
     fn apply_selected_path(&mut self) {
         let Some(selected) = self.state.selected_path.clone() else {
@@ -709,22 +723,28 @@ impl RemoteStateActor {
             // is selected.
             return;
         };
+        let backup = self.state.backup_path.clone();
 
         for (conn_id, conn_state) in self.connections.iter() {
             let Some(conn) = conn_state.handle.upgrade() else {
                 continue;
             };
 
-            // Open path if it doesn't exist yet.
+            // Open selected and backup paths if they do not exist yet.
             self.state
                 .open_path_on_conn(*conn_id, conn_state, &conn, &selected);
+            if let Some(backup) = backup.as_ref() {
+                self.state
+                    .open_path_on_conn(*conn_id, conn_state, &conn, backup);
+            }
 
             for (path_id, path_fourtuple) in conn_state.paths.iter() {
                 let Some(path) = conn.path(*path_id) else {
                     continue;
                 };
 
-                // Closes redundant IP paths so that at most one remains per connection.
+                // Closes redundant IP paths while keeping the selected path and an
+                // optional backup IP path open.
                 //
                 // Relay and custom paths are kept open. Only the client closes paths,
                 // to avoid the client and server independently closing different paths
@@ -732,6 +752,7 @@ impl RemoteStateActor {
                 if conn.side().is_client()
                     && path_fourtuple.is_ip()
                     && path_fourtuple != &selected
+                    && backup.as_ref() != Some(path_fourtuple)
                     && conn_state.paths.values().filter(|a| a.is_ip()).count() > 1
                 {
                     trace!(?path_fourtuple, %conn_id, %path_id, "closing direct path");
@@ -804,6 +825,9 @@ impl RemoteStateActor {
         if !is_goodenough {
             debug!("connections are not good enough, triggering holepunching");
             self.trigger_holepunching();
+        }
+        if !self.connections.is_empty() {
+            self.select_path();
         }
     }
 }
@@ -1242,6 +1266,8 @@ pub(crate) enum RemoteStateMessage {
     NetworkChange { is_major: bool },
     /// Explicitly open candidate direct IP paths and trigger holepunching.
     ProbeDirectPaths(Vec<SocketAddr>),
+    /// Re-run the configured [`PathSelector`] against current open paths.
+    ReselectPaths,
 }
 
 /// Information about a holepunch attempt.
@@ -1504,13 +1530,17 @@ pub trait PathSelector: Send + Sync + std::fmt::Debug + 'static {
 #[cfg_attr(not(feature = "unstable-custom-transports"), allow(unreachable_pub))]
 pub struct PathSelection {
     selection: Option<transports::FourTuple>,
+    backup: Option<transports::FourTuple>,
 }
 
 #[cfg_attr(not(feature = "unstable-custom-transports"), allow(unreachable_pub))]
 impl PathSelection {
     /// An empty selection.
     pub fn none() -> Self {
-        Self { selection: None }
+        Self {
+            selection: None,
+            backup: None,
+        }
     }
 
     /// Sets the path as the selected path.
@@ -1525,7 +1555,26 @@ impl PathSelection {
             );
             return;
         }
+        if self.backup.as_ref() == Some(path.network_path) {
+            self.backup = None;
+        }
         self.selection = Some(path.network_path.clone());
+    }
+
+    /// Keeps one secondary path open in [`PathStatus::Backup`] instead of closing it
+    /// when redundant IP paths are pruned.
+    pub fn keep_backup(&mut self, path: &PathSelectionData<'_>) {
+        if self.selection.as_ref() == Some(path.network_path) {
+            return;
+        }
+        if self.backup.is_some() {
+            tracing::warn!(
+                path = %path.network_path(),
+                "PathSelection already contains a backup path; ignoring additional backup"
+            );
+            return;
+        }
+        self.backup = Some(path.network_path.clone());
     }
 
     /// The selected path: the one data should be sent on. This is not public so
@@ -1535,6 +1584,11 @@ impl PathSelection {
     /// Returns `None` when nothing has been selected.
     pub(crate) fn selected(&self) -> Option<&transports::FourTuple> {
         self.selection.as_ref()
+    }
+
+    /// Optional secondary path to keep open in backup state.
+    pub(crate) fn backup(&self) -> Option<&transports::FourTuple> {
+        self.backup.as_ref()
     }
 }
 
@@ -1637,5 +1691,37 @@ mod tests {
                 assert_eq!(&buf[..len], b"initial");
             }
         }
+    }
+
+    #[test]
+    fn path_selection_keep_backup_is_distinct_from_selected() {
+        let primary = transports::FourTuple::from_remote(transports::Addr::Ip(
+            "192.0.2.1:4000".parse().unwrap(),
+        ));
+        let secondary = transports::FourTuple::from_remote(transports::Addr::Ip(
+            "100.64.0.2:42810".parse().unwrap(),
+        ));
+        let third = transports::FourTuple::from_remote(transports::Addr::Ip(
+            "[2001:db8::1]:4000".parse().unwrap(),
+        ));
+        let p1 = PathSelectionData::for_test(&primary, None);
+        let p2 = PathSelectionData::for_test(&secondary, None);
+        let p3 = PathSelectionData::for_test(&third, None);
+
+        let mut sel = PathSelection::none();
+        sel.set(&p1);
+        sel.keep_backup(&p1); // ignored: same as selected
+        assert_eq!(sel.backup(), None);
+        sel.keep_backup(&p2);
+        sel.keep_backup(&p3); // ignored: backup already set
+        assert_eq!(sel.selected(), Some(&primary));
+        assert_eq!(sel.backup(), Some(&secondary));
+
+        // Promoting a path that was previously marked backup clears backup.
+        let mut sel2 = PathSelection::none();
+        sel2.keep_backup(&p2);
+        sel2.set(&p2);
+        assert_eq!(sel2.selected(), Some(&secondary));
+        assert_eq!(sel2.backup(), None);
     }
 }
